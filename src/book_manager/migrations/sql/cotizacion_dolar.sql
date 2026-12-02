@@ -1,0 +1,10 @@
+INSERT INTO cotizacion_dolar (tipo_id, fecha, valor_compra, valor_venta) VALUES (1, '2026-10-20', 880.0, 900.0);
+INSERT INTO cotizacion_dolar (tipo_id, fecha, valor_compra, valor_venta) VALUES (2, '2026-10-19', 892.0, 912.0);
+INSERT INTO cotizacion_dolar (tipo_id, fecha, valor_compra, valor_venta) VALUES (3, '2026-10-18', 904.0, 924.0);
+INSERT INTO cotizacion_dolar (tipo_id, fecha, valor_compra, valor_venta) VALUES (4, '2026-10-17', 916.0, 936.0);
+INSERT INTO cotizacion_dolar (tipo_id, fecha, valor_compra, valor_venta) VALUES (5, '2026-10-16', 928.0, 948.0);
+INSERT INTO cotizacion_dolar (tipo_id, fecha, valor_compra, valor_venta) VALUES (6, '2026-10-15', 940.0, 960.0);
+INSERT INTO cotizacion_dolar (tipo_id, fecha, valor_compra, valor_venta) VALUES (7, '2026-10-14', 952.0, 972.0);
+INSERT INTO cotizacion_dolar (tipo_id, fecha, valor_compra, valor_venta) VALUES (8, '2026-10-13', 964.0, 984.0);
+INSERT INTO cotizacion_dolar (tipo_id, fecha, valor_compra, valor_venta) VALUES (9, '2026-10-12', 976.0, 996.0);
+INSERT INTO cotizacion_dolar (tipo_id, fecha, valor_compra, valor_venta) VALUES (10, '2026-10-11', 988.0, 1008.0);

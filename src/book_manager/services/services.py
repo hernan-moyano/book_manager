@@ -6,10 +6,15 @@ y la clase orquestadora LibreriaService para coordinar operaciones y reportes.
 """
 from __future__ import annotations
 
+import csv
+import os
 from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import requests
+
+from book_manager.database.connection import ConexionDB
 from book_manager.entities.entities import (
     CotizacionDolar,
     Editorial,
@@ -24,14 +29,14 @@ from book_manager.repositories.repositories import (
     IRepositorio,
     IRepositorioCotizacionDolar,
     IRepositorioStock,
-    RepositorioCotizacionDolarCSV,
-    RepositorioEditorialCSV,
-    RepositorioGeneroCSV,
-    RepositorioLibroCSV,
-    RepositorioMonedaCSV,
-    RepositorioPrecioCSV,
-    RepositorioStockCSV,
-    RepositorioTipoCotizacionCSV,
+    RepositorioCotizacionDolarSQL,
+    RepositorioEditorialesSQL,
+    RepositorioGenerosSQL,
+    RepositorioLibrosSQL,
+    RepositorioMonedasSQL,
+    RepositorioPreciosSQL,
+    RepositorioStockSQL,
+    RepositorioTiposCotizacionSQL,
 )
 
 
@@ -340,6 +345,7 @@ class LibreriaService:
         precio_service: PrecioService,
         stock_service: StockService,
         cotizacion_service: CotizacionDolarService,
+        conexion: Optional[ConexionDB] = None,
     ) -> None:
         self.genero_service = genero_service
         self.editorial_service = editorial_service
@@ -360,38 +366,27 @@ class LibreriaService:
         self.repo_stock = stock_service.repo
         self.repo_cotizaciones = cotizacion_service.repo
 
+        # Conexión con la base de datos (usada por la auditoría del Sprint 3)
+        self._conexion = conexion
+
+    @property
+    def conexion(self) -> Optional[ConexionDB]:
+        """Conexión con la base de datos inyectada (o None si no se indicó)."""
+        return self._conexion
+
     @classmethod
-    def crear_con_archivos_csv(
-        cls, base_dir: str | Path | None = None
+    def crear_con_base_de_datos(
+        cls, conexion: ConexionDB
     ) -> LibreriaService:
-        """Crea la jerarquía de repositorios CSV y servicios por entidad."""
-        if base_dir is None:
-            base_path = Path(__file__).resolve().parent.parent / "migrations" / "csv"
-        else:
-            base_path = Path(base_dir)
-
-        base_path.mkdir(parents=True, exist_ok=True)
-
-        repo_generos = RepositorioGeneroCSV(base_path / "genero.csv")
-        repo_editoriales = RepositorioEditorialCSV(base_path / "editorial.csv")
-        repo_monedas = RepositorioMonedaCSV(base_path / "moneda.csv")
-        repo_tipos = RepositorioTipoCotizacionCSV(base_path / "tipo_cotizacion.csv")
-        repo_libros = RepositorioLibroCSV(
-            base_path / "libro.csv",
-            repo_editoriales=repo_editoriales,
-            repo_generos=repo_generos,
-        )
-        repo_precios = RepositorioPrecioCSV(
-            base_path / "precio.csv",
-            repo_libros=repo_libros,
-            repo_monedas=repo_monedas,
-        )
-        repo_stock = RepositorioStockCSV(
-            base_path / "stock.csv", repo_libros=repo_libros
-        )
-        repo_cotizaciones = RepositorioCotizacionDolarCSV(
-            base_path / "cotizacion_dolar.csv", repo_tipos=repo_tipos
-        )
+        """Crea la jerarquía de repositorios SQL y servicios por entidad."""
+        repo_generos = RepositorioGenerosSQL(conexion)
+        repo_editoriales = RepositorioEditorialesSQL(conexion)
+        repo_monedas = RepositorioMonedasSQL(conexion)
+        repo_tipos = RepositorioTiposCotizacionSQL(conexion)
+        repo_libros = RepositorioLibrosSQL(conexion)
+        repo_precios = RepositorioPreciosSQL(conexion)
+        repo_stock = RepositorioStockSQL(conexion)
+        repo_cotizaciones = RepositorioCotizacionDolarSQL(conexion)
 
         genero_service = GeneroService(repo_generos, repo_libros)
         editorial_service = EditorialService(repo_editoriales, repo_libros)
@@ -417,6 +412,7 @@ class LibreriaService:
             precio_service=precio_service,
             stock_service=stock_service,
             cotizacion_service=cotizacion_service,
+            conexion=conexion,
         )
 
     # ------------------------------ CRUD Genero ------------------------------
@@ -539,6 +535,310 @@ class LibreriaService:
         return salida
 
     def cotizacion_hoy(self, tipo_id: int) -> Optional[float]:
-        """Valor de la cotización del día actual para el tipo indicado."""
+        """Valor de venta de la cotización del día actual para el tipo indicado.
+
+        Args:
+            tipo_id (int): Identificador del tipo de cotización.
+
+        Returns:
+            Optional[float]: Valor de venta del día, o None si no está cargado.
+        """
         item = self.cotizacion_service.obtener_cotizacion(tipo_id, date.today())
-        return None if item is None else item.valor
+        return None if item is None else item.valor_venta
+
+    # -------------------- Precios bimonetarios y exportación -----------------
+    def _moneda_por_codigo(self, codigo: str) -> Optional[Moneda]:
+        """Busca una moneda por su código (en mayúsculas) o None si no existe.
+
+        Args:
+            codigo (str): Código de la moneda (por ejemplo ``USD``).
+
+        Returns:
+            Optional[Moneda]: La moneda encontrada o None.
+        """
+        codigo_normalizado = codigo.strip().upper()
+        for moneda in self.moneda_service.listar_monedas():
+            if moneda.codigo == codigo_normalizado:
+                return moneda
+        return None
+
+    def _cotizacion_aplicable(
+        self, tipo_id: Optional[int] = None
+    ) -> Optional[CotizacionDolar]:
+        """Resuelve la cotización a aplicar para las conversiones.
+
+        Busca primero la cotización del día del tipo indicado (o del tipo
+        'Oficial' si no se indica ninguno); si no hay registro del día, usa
+        el registro más reciente disponible de ese tipo.
+
+        Args:
+            tipo_id (Optional[int]): Identificador del tipo de cotización a
+                aplicar. Si es None se intenta con el tipo 'Oficial'.
+
+        Returns:
+            Optional[CotizacionDolar]: La cotización aplicable o None si el
+                tipo no tiene ningún registro.
+        """
+        tipos = self.tipo_cotizacion_service.listar_tipos_cotizacion()
+        tipo: Optional[TipoCotizacion] = None
+        if tipo_id is not None:
+            tipo = self.tipo_cotizacion_service.obtener_tipo_cotizacion(tipo_id)
+            if tipo is None:
+                raise ValueError(f"No existe el tipo de cotización con id={tipo_id}")
+        else:
+            for t in tipos:
+                if t.nombre.strip().lower() == "oficial":
+                    tipo = t
+                    break
+        if tipo is None:
+            return None
+
+        cotizacion = self.cotizacion_service.obtener_cotizacion(tipo.id, date.today())
+        if cotizacion is not None:
+            return cotizacion
+        historico = self.cotizacion_service.listar_cotizaciones(tipo.id)
+        return historico[-1] if historico else None
+
+    def listar_precios_bimonetarios(
+        self, codigo_moneda: str, tipo_cotizacion_id: Optional[int] = None
+    ) -> List[Dict[str, object]]:
+        """Lista cada libro con su precio en ARS y en la moneda indicada.
+
+        Si el libro no tiene precio cargado en la moneda destino, convierte
+        su precio en pesos con la cotización (valor de venta) del tipo
+        elegido. La fila resultante informa qué tipo de cotización, fecha y
+        valor se aplicaron en la conversión.
+
+        Args:
+            codigo_moneda (str): Código de la moneda destino (por ejemplo
+                ``USD``).
+            tipo_cotizacion_id (Optional[int]): Tipo de cotización a aplicar
+                en la conversión. Si es None se usa el tipo 'Oficial'.
+
+        Returns:
+            List[Dict[str, object]]: Una fila por libro con las claves
+                ``libro``, ``moneda``, ``monto_ars``, ``monto_moneda``,
+                ``cotizacion_tipo``, ``cotizacion_fecha`` y
+                ``cotizacion_valor``.
+
+        Raises:
+            ValueError: Si la moneda o el tipo de cotización no existen.
+        """
+        moneda_destino = self._moneda_por_codigo(codigo_moneda)
+        if moneda_destino is None:
+            raise ValueError(f"No existe la moneda con código '{codigo_moneda}'")
+        moneda_ars = self._moneda_por_codigo("ARS")
+        cotizacion = self._cotizacion_aplicable(tipo_cotizacion_id)
+
+        cotizacion_tipo = cotizacion.tipo.nombre if cotizacion else None
+        cotizacion_fecha = cotizacion.fecha if cotizacion else None
+        cotizacion_valor = cotizacion.valor_venta if cotizacion else None
+
+        filas: List[Dict[str, object]] = []
+        for libro in self.libro_service.listar_libros():
+            precio_ars: Optional[float] = None
+            precio_destino: Optional[float] = None
+            for precio in self.precio_service.listar_precios():
+                if precio.libro.id != libro.id:
+                    continue
+                if (
+                    precio_ars is None
+                    and moneda_ars is not None
+                    and precio.moneda.id == moneda_ars.id
+                ):
+                    precio_ars = precio.monto
+                if precio.moneda.id == moneda_destino.id:
+                    precio_destino = precio.monto
+
+            monto_moneda = precio_destino
+            if monto_moneda is None and precio_ars is not None and cotizacion_valor:
+                if moneda_destino.codigo == "ARS":
+                    monto_moneda = precio_ars
+                else:
+                    monto_moneda = round(precio_ars / cotizacion_valor, 2)
+            filas.append(
+                {
+                    "libro": libro,
+                    "moneda": moneda_destino.codigo,
+                    "monto_ars": precio_ars,
+                    "monto_moneda": monto_moneda,
+                    "cotizacion_tipo": cotizacion_tipo,
+                    "cotizacion_fecha": cotizacion_fecha,
+                    "cotizacion_valor": cotizacion_valor,
+                }
+            )
+        return filas
+
+    def exportar_precios_csv(self, ruta_destino: Optional[str] = None) -> Path:
+        """Exporta la lista de precios en todos los tipos de moneda a un CSV.
+
+        Cada columna es una moneda y cada fila un libro del catálogo.
+
+        Args:
+            ruta_destino (Optional[str]): Ruta del archivo a generar. Si no se
+                indica, se usa ``migrations/precios_export.csv``.
+
+        Returns:
+            Path: Ruta del archivo CSV generado.
+        """
+        if ruta_destino is None:
+            ruta_destino = (
+                Path(__file__).resolve().parent.parent / "migrations" / "precios_export.csv"
+            )
+        ruta = Path(ruta_destino)
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+
+        monedas = self.moneda_service.listar_monedas()
+        precios_por_libro: Dict[int, Dict[str, float]] = {}
+        for precio in self.precio_service.listar_precios():
+            precios_por_libro.setdefault(precio.libro.id, {})[
+                precio.moneda.codigo
+            ] = precio.monto
+
+        libros = self.libro_service.listar_libros()
+        with open(ruta, "w", newline="", encoding="utf-8") as archivo:
+            escritor = csv.writer(archivo)
+            escritor.writerow(
+                ["ID Libro", "Título", "Autor"] + [m.codigo for m in monedas]
+            )
+            for libro in libros:
+                precios = precios_por_libro.get(libro.id, {})
+                escritor.writerow(
+                    [libro.id, libro.titulo, libro.autor]
+                    + [precios.get(m.codigo, "") for m in monedas]
+                )
+        return ruta
+
+
+# --------------------------- Servicio de cotizaciones -------------------------
+class ServicioCotizacionDolar:
+    """Sprint 2: descarga las cotizaciones del dólar y las registra en la base.
+
+    Consume la API pública del dólar (configurada con la variable de entorno
+    ``API_URL`` del archivo ``.env``) y registra las cotizaciones del día,
+    conservando los valores de compra y de venta de cada tipo.
+    """
+
+    def __init__(self, service: LibreriaService) -> None:
+        """Inyecta el servicio de la librería sobre el que se registran los datos.
+
+        Args:
+            service (LibreriaService): Servicio orquestador del dominio.
+        """
+        self.service = service
+
+    def _resolver_url(self) -> str:
+        """Obtiene la URL de la API desde la variable de entorno ``API_URL``.
+
+        La URL es obligatoria: no hay un valor por defecto en el código, de
+        modo que el archivo ``.env`` sea la única fuente de configuración.
+
+        Returns:
+            str: URL configurada de la API del dólar.
+
+        Raises:
+            ValueError: Si ``API_URL`` no está definida o está vacía.
+        """
+        url = os.environ.get("API_URL", "").strip()
+        if not url:
+            raise ValueError(
+                "API_URL no está definida. Configurá la variable API_URL en el "
+                "archivo .env con la URL de la API del dólar."
+            )
+        return url
+
+    def _descargar(self, url: str) -> List[Dict[str, object]]:
+        """Descarga y valida la respuesta JSON de la API del dólar.
+
+        Args:
+            url (str): URL de la API del dólar.
+
+        Returns:
+            List[Dict[str, object]]: Lista de cotizaciones crudas de la API.
+
+        Raises:
+            ValueError: Si la API responde con error de red, un estado HTTP
+                distinto de 200 o un cuerpo JSON inválido.
+        """
+        try:
+            respuesta = requests.get(url, timeout=15)
+        except requests.RequestException as exc:
+            raise ValueError(
+                f"No se pudo conectar con la API del dólar ({exc.__class__.__name__}: {exc})"
+            ) from exc
+        if respuesta.status_code != 200:
+            raise ValueError(
+                f"La API del dólar respondió con estado {respuesta.status_code}"
+            )
+        try:
+            datos = respuesta.json()
+        except ValueError as exc:
+            raise ValueError("La API del dólar no devolvió un JSON válido") from exc
+        if not isinstance(datos, list):
+            raise ValueError("La API del dólar no devolvió una lista de cotizaciones")
+        return datos
+
+    def obtener_cotizaciones(self) -> List[CotizacionDolar]:
+        """Descarga las cotizaciones desde la API y las registra en la base.
+
+        Crea los tipos de cotización que la API informe y no existan, y para
+        cada tipo guarda (o actualiza si ya estaba cargada) la cotización del
+        día con sus valores de compra y venta.
+
+        Returns:
+            List[CotizacionDolar]: Cotizaciones registradas en la base.
+
+        Raises:
+            ValueError: Si falta la configuración, falla la comunicación con
+                la API o los datos recibidos son inválidos.
+        """
+        url = self._resolver_url()
+        datos = self._descargar(url)
+
+        tipos = {
+            t.nombre.strip().lower(): t
+            for t in self.service.tipo_cotizacion_service.listar_tipos_cotizacion()
+        }
+        max_id = max(
+            (t.id for t in self.service.tipo_cotizacion_service.listar_tipos_cotizacion()),
+            default=0,
+        )
+
+        cotizaciones: List[CotizacionDolar] = []
+        for item in datos:
+            nombre = (item.get("nombre") or "Desconocido").strip()
+            compra = item.get("compra")
+            venta = item.get("venta")
+            if compra is None and venta is None:
+                continue
+            # Si la API informa un solo valor, se replica en ambos campos.
+            if compra is None:
+                compra = venta
+            if venta is None:
+                venta = compra
+            fecha_txt = item.get("fecha") or item.get("fechaActualizacion") or ""
+            fecha = date.fromisoformat(fecha_txt[:10]) if fecha_txt else date.today()
+
+            tipo = tipos.get(nombre.lower())
+            if tipo is None:
+                max_id += 1
+                tipo = TipoCotizacion(max_id, nombre)
+                self.service.tipo_cotizacion_service.alta_tipo_cotizacion(tipo)
+                tipos[nombre.lower()] = tipo
+
+            cotizacion = CotizacionDolar(
+                tipo=tipo,
+                fecha=fecha,
+                valor_compra=float(compra),
+                valor_venta=float(venta),
+            )
+
+            existente = self.service.cotizacion_service.obtener_cotizacion(
+                tipo.id, fecha
+            )
+            if existente is None:
+                self.service.cotizacion_service.alta_cotizacion(cotizacion)
+            else:
+                self.service.cotizacion_service.modificar_cotizacion(cotizacion)
+            cotizaciones.append(cotizacion)
+        return cotizaciones
